@@ -1,0 +1,281 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, user-scalable=no">
+<title>Pelicano Pescador</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #0b2a3f; }
+  body { display: flex; align-items: center; justify-content: center; font-family: system-ui, sans-serif; }
+  #wrap { width: 100%; max-width: 900px; }
+  canvas { display: block; width: 100%; height: auto; touch-action: none; border-radius: 12px; cursor: pointer; box-shadow: 0 8px 30px rgba(0,0,0,.4); }
+  p { color: #9fc4dc; text-align: center; font-size: 13px; margin: 8px 0 0; }
+</style>
+</head>
+<body>
+<div id="wrap">
+  <canvas id="c" width="900" height="500"></canvas>
+  <p>Mouse / dedo / setas ↑↓ para mover · M liga/desliga o som</p>
+</div>
+<script>
+(() => {
+  const cv = document.getElementById('c'), ctx = cv.getContext('2d');
+  const W = 900, H = 500, WATER = 250;
+  let state = 'menu', best = 0, muted = false;
+  try { best = +localStorage.getItem('pelicano_best') || 0; } catch (e) {}
+
+  let score, lives, combo, lastCatch, fish, haz, parts, texts, speed, caught, py, ty, inv, tF, tH, t = 0;
+  const keys = {};
+
+  function reset() {
+    score = 0; lives = 3; combo = 1; lastCatch = -99; fish = []; haz = []; parts = []; texts = [];
+    speed = 2.2; caught = 0; py = 200; ty = 200; inv = 0; tF = 0.3; tH = 2.5;
+  }
+  reset();
+
+  // ---------- áudio ----------
+  let ac = null;
+  function beep(f, d, type = 'sine', vol = 0.08, slide = 0) {
+    if (muted) return;
+    try {
+      ac = ac || new (window.AudioContext || window.webkitAudioContext)();
+      const o = ac.createOscillator(), g = ac.createGain();
+      o.type = type; o.frequency.setValueAtTime(f, ac.currentTime);
+      if (slide) o.frequency.linearRampToValueAtTime(f + slide, ac.currentTime + d);
+      g.gain.setValueAtTime(vol, ac.currentTime);
+      g.gain.exponentialRampToValueAtTime(0.0001, ac.currentTime + d);
+      o.connect(g); g.connect(ac.destination); o.start(); o.stop(ac.currentTime + d);
+    } catch (e) {}
+  }
+
+  // ---------- entrada ----------
+  function setTarget(e) {
+    const r = cv.getBoundingClientRect();
+    ty = Math.max(30, Math.min(H - 30, (e.clientY - r.top) * H / r.height));
+  }
+  cv.addEventListener('pointermove', e => { if (state === 'play') setTarget(e); });
+  cv.addEventListener('pointerdown', e => {
+    if (state === 'play') setTarget(e);
+    else if (state === 'menu' || (state === 'over' && t - overAt > 0.6)) start();
+  });
+  addEventListener('keydown', e => {
+    keys[e.key] = true;
+    if (['ArrowUp', 'ArrowDown', ' '].includes(e.key)) e.preventDefault();
+    if (e.key === 'm' || e.key === 'M') muted = !muted;
+    if ((e.key === ' ' || e.key === 'Enter') && (state === 'menu' || (state === 'over' && t - overAt > 0.6))) start();
+  });
+  addEventListener('keyup', e => keys[e.key] = false);
+
+  let overAt = 0;
+  function start() { reset(); state = 'play'; beep(520, 0.15, 'triangle', 0.08, 200); }
+  function gameOver() {
+    state = 'over'; overAt = t;
+    if (score > best) { best = score; try { localStorage.setItem('pelicano_best', best); } catch (e) {} }
+    beep(300, 0.5, 'sawtooth', 0.07, -200);
+  }
+
+  // ---------- spawns ----------
+  const rnd = (a, b) => a + Math.random() * (b - a);
+  function spawnFish() {
+    const r = Math.random();
+    if (r < 0.12) { // peixe dourado que salta
+      fish.push({ x: rnd(500, 800), y: H - 20, vy: -rnd(11, 13), jump: true, type: 'gold', pts: 5, v: 0.5, r: 16, ph: 0 });
+    } else if (r < 0.4) {
+      fish.push({ x: W + 30, y: rnd(WATER + 30, H - 40), type: 'blue', pts: 2, v: 2, r: 12, ph: rnd(0, 6) });
+    } else {
+      fish.push({ x: W + 30, y: rnd(WATER + 30, H - 40), type: 'orange', pts: 1, v: 0, r: 15, ph: rnd(0, 6) });
+    }
+  }
+  function spawnHazard() {
+    if (Math.random() < 0.5) haz.push({ kind: 'bag', x: W + 40, y: rnd(WATER + 10, H - 60), ph: rnd(0, 6), r: 24 });
+    else haz.push({ kind: 'hook', x: W + 40, y: rnd(WATER + 40, H - 50), r: 14 });
+  }
+
+  function burst(x, y, color, n = 10) {
+    for (let i = 0; i < n; i++) parts.push({ x, y, vx: rnd(-3, 3), vy: rnd(-4, 1), life: rnd(0.4, 0.8), c: color });
+  }
+
+  // ---------- atualização ----------
+  function update(dt) {
+    const k = dt * 60;
+    if (keys['ArrowUp'] || keys['w']) ty -= 6 * k;
+    if (keys['ArrowDown'] || keys['s']) ty += 6 * k;
+    ty = Math.max(30, Math.min(H - 30, ty));
+    py += (ty - py) * Math.min(1, 0.15 * k);
+
+    tF -= dt; tH -= dt;
+    if (tF <= 0) { spawnFish(); tF = rnd(0.5, 1.0) * (2.4 / speed) * 1.2; }
+    if (tH <= 0) { spawnHazard(); tH = rnd(1.4, 2.6) * (2.4 / speed) * 1.2; }
+    if (t - lastCatch > 2.2) combo = 1;
+    inv = Math.max(0, inv - dt);
+
+    const mouth = [{ x: 150 + 78, y: py - 6 }, { x: 150 + 58, y: py - 2 }];
+
+    for (const f of fish) {
+      f.x -= (speed + f.v) * k; f.ph += 0.2 * k;
+      if (f.jump) { f.vy += 0.22 * k; f.y += f.vy * k; }
+      for (const m of mouth) {
+        if (!f.dead && Math.hypot(f.x - m.x, f.y - m.y) < f.r + 12) {
+          f.dead = true;
+          if (t - lastCatch < 2.2) combo = Math.min(5, combo + 1);
+          lastCatch = t;
+          const gain = f.pts * combo;
+          score += gain; caught++;
+          texts.push({ x: f.x, y: f.y - 10, s: '+' + gain + (combo > 1 ? ' x' + combo : ''), life: 0.9 });
+          burst(f.x, f.y, f.type === 'gold' ? '#ffd84a' : '#bfe6ff');
+          beep(600 + combo * 80, 0.12, 'triangle', 0.08, 250);
+          if (caught % 10 === 0) { speed += 0.4; texts.push({ x: W / 2 - 40, y: 80, s: 'Mais rápido!', life: 1.2 }); }
+        }
+      }
+    }
+    fish = fish.filter(f => !f.dead && f.x > -60 && f.y < H + 60);
+
+    for (const h of haz) {
+      h.x -= (speed * 0.9) * k;
+      if (h.kind === 'bag') { h.ph += 0.05 * k; h.yy = h.y + Math.sin(h.ph) * 12; } else h.yy = h.y;
+      if (!inv && Math.hypot(h.x - 150, h.yy - py) < h.r + 24) {
+        lives--; inv = 1.6; combo = 1;
+        burst(150, py, '#ff6b6b', 14); beep(200, 0.3, 'square', 0.07, -80);
+        h.x = -100;
+        if (lives <= 0) gameOver();
+      }
+    }
+    haz = haz.filter(h => h.x > -80);
+
+    for (const p of parts) { p.x += p.vx * k; p.y += p.vy * k; p.vy += 0.15 * k; p.life -= dt; }
+    parts = parts.filter(p => p.life > 0);
+    for (const s of texts) { s.y -= 0.8 * k; s.life -= dt; }
+    texts = texts.filter(s => s.life > 0);
+  }
+
+  // ---------- desenho ----------
+  function drawSky() {
+    const g = ctx.createLinearGradient(0, 0, 0, WATER);
+    g.addColorStop(0, '#6ec6f5'); g.addColorStop(1, '#d9f1ff');
+    ctx.fillStyle = g; ctx.fillRect(0, 0, W, WATER);
+    ctx.fillStyle = '#fff6b0'; ctx.beginPath(); ctx.arc(760, 70, 34, 0, 7); ctx.fill();
+    ctx.fillStyle = 'rgba(255,255,255,.85)';
+    for (let i = 0; i < 4; i++) {
+      const cx = ((i * 260 - t * (10 + i * 4)) % (W + 200) + W + 200) % (W + 200) - 100, cy = 50 + i * 38;
+      ctx.beginPath(); ctx.ellipse(cx, cy, 48, 14, 0, 0, 7); ctx.ellipse(cx + 26, cy - 8, 28, 12, 0, 0, 7); ctx.fill();
+    }
+  }
+  function drawSea() {
+    const g = ctx.createLinearGradient(0, WATER, 0, H);
+    g.addColorStop(0, '#2f9fd1'); g.addColorStop(1, '#0a4a7a');
+    ctx.fillStyle = g; ctx.fillRect(0, WATER, W, H - WATER);
+  }
+  function drawWaves() {
+    ctx.fillStyle = 'rgba(10,80,140,.28)'; ctx.fillRect(0, WATER, W, H - WATER);
+    ctx.strokeStyle = 'rgba(255,255,255,.8)'; ctx.lineWidth = 3; ctx.beginPath();
+    for (let x = 0; x <= W; x += 10) {
+      const y = WATER + Math.sin(x * 0.03 + t * 2) * 4;
+      x ? ctx.lineTo(x, y) : ctx.moveTo(x, y);
+    }
+    ctx.stroke();
+  }
+  function drawFish(f) {
+    ctx.save(); ctx.translate(f.x, f.y);
+    if (f.jump) ctx.rotate(Math.atan2(f.vy, -3) + Math.PI);
+    const col = { orange: '#ff9a3c', blue: '#4a8bff', gold: '#ffd23f' }[f.type];
+    const s = f.r / 15, wob = Math.sin(f.ph) * 4;
+    ctx.scale(s, s);
+    ctx.fillStyle = col;
+    ctx.beginPath(); ctx.ellipse(0, 0, 18, 10, 0, 0, 7); ctx.fill();
+    ctx.beginPath(); ctx.moveTo(16, 0); ctx.lineTo(30, -9 + wob); ctx.lineTo(30, 9 + wob); ctx.fill();
+    ctx.fillStyle = '#fff'; ctx.beginPath(); ctx.arc(-9, -3, 3.2, 0, 7); ctx.fill();
+    ctx.fillStyle = '#000'; ctx.beginPath(); ctx.arc(-9.5, -3, 1.5, 0, 7); ctx.fill();
+    if (f.type === 'gold') { ctx.strokeStyle = '#fff8'; ctx.lineWidth = 2; ctx.beginPath(); ctx.arc(0, 0, 22, 0, 7); ctx.stroke(); }
+    ctx.restore();
+  }
+  function drawHazard(h) {
+    ctx.save(); ctx.translate(h.x, h.yy);
+    if (h.kind === 'bag') {
+      ctx.fillStyle = 'rgba(255,255,255,.85)';
+      ctx.beginPath(); ctx.moveTo(-14, -20); ctx.quadraticCurveTo(-28, 4, -10, 22); ctx.quadraticCurveTo(0, 14, 10, 22);
+      ctx.quadraticCurveTo(28, 4, 14, -20); ctx.quadraticCurveTo(0, -8, -14, -20); ctx.fill();
+      ctx.strokeStyle = '#bbb'; ctx.lineWidth = 1.5; ctx.stroke();
+    } else {
+      ctx.strokeStyle = '#ddd'; ctx.lineWidth = 2;
+      ctx.beginPath(); ctx.moveTo(0, -h.yy); ctx.lineTo(0, 0); ctx.stroke();
+      ctx.strokeStyle = '#e6e6e6'; ctx.lineWidth = 4; ctx.beginPath(); ctx.arc(-6, 2, 9, -Math.PI / 2, Math.PI * 0.9); ctx.stroke();
+      ctx.fillStyle = '#ff5a5a'; ctx.beginPath(); ctx.arc(0, 18, 4, 0, 7); ctx.fill();
+    }
+    ctx.restore();
+  }
+  function drawPelican() {
+    if (inv > 0 && Math.floor(t * 12) % 2) return;
+    ctx.save(); ctx.translate(150, py);
+    ctx.rotate(Math.max(-0.4, Math.min(0.4, (ty - py) * 0.01)));
+    // cauda
+    ctx.fillStyle = '#cfc9b8'; ctx.beginPath(); ctx.moveTo(-30, -2); ctx.lineTo(-58, -8); ctx.lineTo(-56, 8); ctx.fill();
+    // corpo
+    ctx.fillStyle = '#f6f2e8'; ctx.strokeStyle = '#b8b09a'; ctx.lineWidth = 2;
+    ctx.beginPath(); ctx.ellipse(0, 0, 36, 20, 0, 0, 7); ctx.fill(); ctx.stroke();
+    // pescoço e cabeça
+    ctx.beginPath(); ctx.moveTo(18, -8); ctx.quadraticCurveTo(34, -10, 32, -24); ctx.lineTo(44, -22); ctx.quadraticCurveTo(44, 0, 26, 8); ctx.fill();
+    ctx.beginPath(); ctx.arc(36, -20, 11, 0, 7); ctx.fill(); ctx.stroke();
+    // bico (parte de cima) e papo
+    ctx.fillStyle = '#f6b042'; ctx.strokeStyle = '#c98a1f';
+    ctx.beginPath(); ctx.moveTo(42, -22); ctx.lineTo(82, -8); ctx.lineTo(44, -12); ctx.closePath(); ctx.fill(); ctx.stroke();
+    ctx.fillStyle = '#ffc765';
+    ctx.beginPath(); ctx.moveTo(44, -12); ctx.lineTo(80, -7); ctx.quadraticCurveTo(66, 16, 44, -6); ctx.closePath(); ctx.fill(); ctx.stroke();
+    // olho
+    ctx.fillStyle = '#222'; ctx.beginPath(); ctx.arc(38, -23, 2.6, 0, 7); ctx.fill();
+    ctx.fillStyle = '#fff'; ctx.beginPath(); ctx.arc(38.8, -23.8, 0.9, 0, 7); ctx.fill();
+    // asa batendo
+    ctx.save(); ctx.translate(-2, -6); ctx.rotate(-0.2 + Math.sin(t * 12) * 0.6);
+    ctx.fillStyle = '#e2ddd0'; ctx.strokeStyle = '#b8b09a';
+    ctx.beginPath(); ctx.ellipse(-18, 0, 30, 9, 0, 0, 7); ctx.fill(); ctx.stroke();
+    ctx.restore();
+    ctx.restore();
+  }
+  function drawHUD() {
+    ctx.fillStyle = '#fff'; ctx.font = 'bold 22px system-ui'; ctx.textAlign = 'left';
+    ctx.shadowColor = 'rgba(0,0,0,.4)'; ctx.shadowBlur = 4;
+    ctx.fillText('🐟 ' + score, 16, 32);
+    ctx.font = '14px system-ui'; ctx.fillText('Recorde: ' + best, 16, 54);
+    if (combo > 1) { ctx.fillStyle = '#ffd84a'; ctx.font = 'bold 20px system-ui'; ctx.fillText('Combo x' + combo, 16, 80); }
+    ctx.textAlign = 'right'; ctx.font = '22px system-ui'; ctx.fillStyle = '#fff';
+    ctx.fillText('❤'.repeat(Math.max(0, lives)) + '♡'.repeat(Math.max(0, 3 - lives)), W - 16, 32);
+    ctx.shadowBlur = 0;
+  }
+  function panel(title, lines) {
+    ctx.fillStyle = 'rgba(5,30,50,.62)'; ctx.fillRect(0, 0, W, H);
+    ctx.textAlign = 'center'; ctx.fillStyle = '#fff'; ctx.font = 'bold 54px system-ui';
+    ctx.fillText(title, W / 2, 170);
+    ctx.font = '20px system-ui'; ctx.fillStyle = '#d6ecfa';
+    lines.forEach((l, i) => ctx.fillText(l, W / 2, 230 + i * 30));
+    ctx.fillStyle = '#ffd84a'; ctx.font = 'bold 24px system-ui';
+    ctx.fillText('Clique, toque ou aperte Espaço para jogar', W / 2, 230 + lines.length * 30 + 30);
+  }
+
+  function draw() {
+    drawSky(); drawSea();
+    fish.forEach(drawFish); haz.forEach(drawHazard);
+    drawPelican();
+    drawWaves();
+    for (const p of parts) { ctx.globalAlpha = Math.max(0, p.life * 1.5); ctx.fillStyle = p.c; ctx.beginPath(); ctx.arc(p.x, p.y, 3, 0, 7); ctx.fill(); }
+    ctx.globalAlpha = 1;
+    ctx.textAlign = 'center'; ctx.font = 'bold 20px system-ui';
+    for (const s of texts) { ctx.globalAlpha = Math.min(1, s.life * 2); ctx.fillStyle = '#fff'; ctx.fillText(s.s, s.x, s.y); }
+    ctx.globalAlpha = 1;
+    if (state !== 'menu') drawHUD();
+    if (state === 'menu') panel('Pelicano Pescador', ['Mova o pelicano e pegue peixes com o bico!', 'Peixes dourados valem 5. Pegue em sequência para fazer combo.', 'Cuidado com sacolas plásticas e anzóis!']);
+    if (state === 'over') panel('Fim de jogo', ['Você pescou ' + caught + ' peixes e fez ' + score + ' pontos', score >= best && score > 0 ? '🏆 Novo recorde!' : 'Recorde: ' + best]);
+  }
+
+  let last = performance.now();
+  function loop(now) {
+    const dt = Math.min(0.05, (now - last) / 1000); last = now; t += dt;
+    if (state === 'play') update(dt);
+    else { py = 200 + Math.sin(t * 2) * 25; fish.forEach(f => f.ph += 0.2); }
+    if (state === 'menu') { if (Math.random() < dt * 1.2) spawnFish(); for (const f of fish) f.x -= 2 * dt * 60; fish = fish.filter(f => f.x > -60 && f.y < H + 60); }
+    draw();
+    requestAnimationFrame(loop);
+  }
+  requestAnimationFrame(loop);
+})();
+</script>
+</body>
+</html>
